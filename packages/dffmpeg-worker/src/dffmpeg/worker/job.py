@@ -307,6 +307,18 @@ class JobRunner:
                 await self._binary_uploader_task
 
             return ret
+        except asyncio.CancelledError:
+            # asyncio.wait() does not cancel the tasks it waits on, and CancelledError
+            # is not an Exception, so without this a job cancel orphaned the executor
+            # task: its subprocess encoded to end of input after the client had gone.
+            self._executor_done = True
+            for task in (executor_task, self._binary_uploader_task):
+                if not task.done():
+                    task.cancel()
+            # Wait for the executor's finally to terminate the subprocess before
+            # the runner reports the job canceled.
+            await asyncio.gather(executor_task, self._binary_uploader_task, return_exceptions=True)
+            raise
         except Exception as e:
             logger.error(f"Job execution failed or uploader crashed: {e}")
             self._executor_done = True

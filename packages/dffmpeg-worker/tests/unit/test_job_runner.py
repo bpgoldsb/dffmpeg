@@ -157,6 +157,50 @@ async def test_job_runner_cancel():
 
 
 @pytest.mark.asyncio
+async def test_job_runner_cancel_stops_executor():
+    """A job cancel must cancel the executor (and so its subprocess), not orphan it."""
+    job_id = ULID()
+    mock_client = AsyncMock(spec=AuthenticatedAsyncClient)
+    mock_executor = AsyncMock(spec=JobExecutor)
+
+    started = asyncio.Event()
+    executor_cleaned_up = False
+
+    async def hang(*args, **kwargs):
+        nonlocal executor_cleaned_up
+        started.set()
+        try:
+            await asyncio.sleep(10)
+            return 0
+        finally:
+            # Stands in for SubprocessJobExecutor's terminate-the-process finally
+            executor_cleaned_up = True
+
+    mock_executor.execute.side_effect = hang
+
+    runner = JobRunner(
+        config=WorkerConfig(client_id="test-worker", hmac_key="dummy-key"),
+        client=mock_client,
+        job_id=job_id,
+        job_payload={},
+        cleanup_callback=MagicMock(),
+        executor=mock_executor,
+    )
+
+    await runner.start()
+    await asyncio.wait_for(started.wait(), timeout=1)
+
+    await runner.cancel()
+
+    # The executor's cleanup has run by the time cancel() returns
+    assert executor_cleaned_up is True
+    status_calls = [
+        call for call in mock_client.post.call_args_list if call[0][0] == runner.coordinator_paths["status"]
+    ]
+    assert [c[1]["json"]["status"] for c in status_calls] == ["canceled"]
+
+
+@pytest.mark.asyncio
 async def test_job_runner_abort():
     # Setup
     job_id = ULID()
