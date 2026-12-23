@@ -116,6 +116,7 @@ def create_job_record():
         status: JobStatus = "pending",
         transport: str = "http_polling",
         transport_metadata: Optional[Dict[str, Any]] = None,
+        supported_features: Optional[List[str]] = None,
     ) -> JobRecord:
         job = JobRecord(
             job_id=job_id,
@@ -129,6 +130,7 @@ def create_job_record():
             transport_metadata=transport_metadata if transport_metadata is not None else {},
             created_at=datetime.now(timezone.utc),
             last_update=datetime.now(timezone.utc),
+            supported_features=supported_features or [],
         )
         await app.state.db.jobs.create_job(job)
         return job

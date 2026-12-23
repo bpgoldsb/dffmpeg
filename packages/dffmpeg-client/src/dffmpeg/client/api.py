@@ -10,6 +10,7 @@ from dffmpeg.common.loop_utils import heartbeat_loop
 from dffmpeg.common.models import (
     ClientHeartbeatPayload,
     CommandResponse,
+    JobControlPayload,
     JobLogsMessage,
     JobLogsResponse,
     JobRecord,
@@ -56,6 +57,7 @@ class DFFmpegClient:
         working_directory: Optional[str] = None,
         monitor: bool = False,
         heartbeat_interval: Optional[int] = None,
+        supported_features: Optional[List[str]] = None,
     ) -> JobRecord:
         """
         Submits a job to the coordinator.
@@ -79,6 +81,7 @@ class DFFmpegClient:
             supported_transports=supported_transports,
             monitor=monitor,
             heartbeat_interval=heartbeat_interval,
+            supported_features=list(supported_features or []),
         )
 
         resp = await self.client.post(path, json=payload.model_dump(mode="json"))
@@ -99,6 +102,29 @@ class DFFmpegClient:
         resp = await self.client.post(path)
         resp.raise_for_status()
         return CommandResponse.model_validate(resp.json())
+
+    async def send_job_control(self, job_id: str, control: str = "", eof: bool = False) -> bool:
+        """
+        Forwards stdin control bytes (p/u/q) and/or stdin EOF to the job's worker
+        via POST /jobs/{job_id}/control. Fire-and-forget: no ack from the worker.
+
+        Returns:
+            bool: True if the coordinator queued the message (202). False for the
+            benign "not deliverable" answers (404 job gone, 409 not assigned yet or
+            job_control unsupported, 410 job finished), which callers ignore.
+
+        Raises:
+            ValueError: If the control/eof combination is invalid (validated locally).
+            httpx.HTTPStatusError: For any other error status (auth, bad request).
+        """
+        payload = JobControlPayload(job_id=str(job_id), control=control, eof=eof)
+        path = f"/jobs/{job_id}/control"
+        resp = await self.client.post(path, json=payload.model_dump(mode="json"))
+        if resp.status_code in (404, 409, 410):
+            logger.debug(f"job_control for {job_id} not delivered ({resp.status_code}): {resp.text}")
+            return False
+        resp.raise_for_status()
+        return True
 
     async def list_jobs(self, window: int = 3600, since_id: str | None = None) -> List[JobRecord]:
         """Lists active and recently finished jobs."""

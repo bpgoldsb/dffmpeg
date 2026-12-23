@@ -12,6 +12,8 @@ from dffmpeg.common.models import (
     ClientHeartbeatPayload,
     CommandResponse,
     EOFPayload,
+    JobControlMessage,
+    JobControlPayload,
     JobLogsMessage,
     JobLogsPayload,
     JobLogsResponse,
@@ -573,6 +575,79 @@ async def job_client_heartbeat(
             )
         )
         return CommandResponse(status="ok", detail="Job already finished")
+
+    return CommandResponse(status="ok")
+
+
+# Job states in which a job_control message is forwarded to the assigned worker.
+JOB_CONTROL_DELIVERABLE_STATES = ("assigned", "running")
+# Job states that are finished (or being torn down): control is moot, benign 410.
+JOB_CONTROL_GONE_STATES = ("completed", "failed", "canceled", "canceling")
+
+
+@router.post("/jobs/{job_id}/control", status_code=202)
+async def job_control(
+    job_id: str,
+    payload: JobControlPayload,
+    identity: AuthenticatedIdentity = Depends(required_hmac_auth),
+    transports: TransportManager = Depends(get_transports),
+    job_repo: JobRepository = Depends(get_job_repo),
+) -> CommandResponse:
+    """
+    Forwards a client's stdin control bytes (p/u/q, or stdin EOF) to the job's
+    assigned worker as a JobControlMessage. Fire-and-forget: no sequence number,
+    no ack. Authorised like the client heartbeat: the job's requester, or admin.
+
+    Status codes:
+        202: Message queued for the assigned worker.
+        400: Invalid job ID, or the body's job_id differs from the path's.
+        403: Caller is neither the job's requester nor an admin.
+        404: Job not found.
+        409: Not deliverable now (benign, nothing sent). `detail` is
+            "job_control_unsupported" (the job's client did not advertise
+            JOB_CONTROL_FEATURE, so its worker has no stdin pipe) or
+            "job_not_assigned" (still pending, no worker yet).
+        410: Job finished or canceling (benign, nothing sent).
+        422: Body is not a valid JobControlPayload.
+    """
+    try:
+        j_id = ULID.from_str(job_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid job ID")
+
+    try:
+        body_id: Optional[ULID] = ULID.from_str(payload.job_id)
+    except ValueError:
+        body_id = None
+    if body_id != j_id:
+        raise HTTPException(status_code=400, detail="Body job_id does not match path job ID")
+
+    job = await job_repo.get_job(j_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    if job.requester_id != identity.client_id and identity.role != "admin":
+        raise HTTPException(status_code=403, detail="No permission to control this job")
+
+    # Only a job_control job's worker spawned ffmpeg with a stdin pipe, and only
+    # a worker of this build understands the message (older ones may loop on it).
+    if not job.supports_job_control:
+        raise HTTPException(status_code=409, detail="job_control_unsupported")
+
+    if job.status in JOB_CONTROL_GONE_STATES:
+        raise HTTPException(status_code=410, detail=f"Job is in '{job.status}' state")
+
+    if job.status not in JOB_CONTROL_DELIVERABLE_STATES or job.worker_id is None:
+        raise HTTPException(status_code=409, detail="job_not_assigned")
+
+    await transports.send_message(
+        JobControlMessage(
+            recipient_id=job.worker_id,
+            job_id=j_id,
+            sender_id=identity.client_id,
+            payload=JobControlPayload(job_id=str(j_id), control=payload.control, eof=payload.eof),
+        )
+    )
 
     return CommandResponse(status="ok")
 
