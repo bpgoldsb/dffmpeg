@@ -6,8 +6,10 @@ import sys
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, Union
 
 import httpx
+
 from dffmpeg.client.api import DFFmpegClient
 from dffmpeg.client.config import ClientConfig, load_config
+from dffmpeg.client.stdin_control import StdinControlForwarder, stdin_is_control_pipe
 from dffmpeg.client.telemetry import heartbeat_loop_task, push_invocation_outcome
 from dffmpeg.common.cli_utils import (
     add_config_arg,
@@ -24,7 +26,13 @@ from dffmpeg.common.formatting import (
     print_worker_details,
     print_worker_list,
 )
-from dffmpeg.common.models import JobLogsMessage, JobRecord, JobStatusMessage, JobStreamModeSwitchMessage
+from dffmpeg.common.models import (
+    JOB_CONTROL_FEATURE,
+    JobLogsMessage,
+    JobRecord,
+    JobStatusMessage,
+    JobStreamModeSwitchMessage,
+)
 from dffmpeg.common.paths import map_arguments, map_path
 from dffmpeg.common.version import get_package_version
 
@@ -40,6 +48,10 @@ logger = logging.getLogger(__name__)
 # its own named pre-output failure category.
 NO_WORKERS_ONLINE_STATUS = 503
 NO_WORKERS_ONLINE_ERROR_CODE = "no_workers_online"
+
+# The fd the proxy reads Jellyfin's throttle bytes (p/u/q) from. A module
+# attribute so tests can point it at an os.pipe().
+STDIN_CONTROL_FD = 0
 
 # ffmpeg options that make ffmpeg print something and exit WITHOUT transcoding.
 # Forwarding one of these to a worker is pure overhead: the answer describes the
@@ -265,6 +277,7 @@ async def _submit_and_await_first_signal(
     binary_name: str,
     job_args: List[str],
     coordinator_request_timeout: float,
+    job_control: bool = False,
 ) -> Tuple[JobRecord, Optional[Union[JobLogsMessage, JobStatusMessage]], AsyncIterator[Any]]:
     """
     Submits a job and waits -- bounded by `coordinator_request_timeout` -- for
@@ -281,9 +294,15 @@ async def _submit_and_await_first_signal(
     None if the stream ended with zero messages (also unusual enough to be
     worth surfacing, but here it's simply passed through so the caller can
     keep streaming normally).
+
+    `job_control`: advertise the job_control feature on submit (only when the
+    proxy's stdin is a pipe). When False the submit call is unchanged.
     """
     try:
         processed_job_args, paths, mapped_cwd = _prepare_job_submission(client, job_args)
+        submit_kwargs: Dict[str, Any] = {}
+        if job_control:
+            submit_kwargs["supported_features"] = [JOB_CONTROL_FEATURE]
 
         try:
             job = await asyncio.wait_for(
@@ -294,6 +313,7 @@ async def _submit_and_await_first_signal(
                     working_directory=mapped_cwd,
                     monitor=True,
                     heartbeat_interval=client.config.job_heartbeat_interval,
+                    **submit_kwargs,
                 ),
                 timeout=coordinator_request_timeout,
             )
@@ -343,10 +363,26 @@ async def _run_dffmpeg_job(client: DFFmpegClient, config: ClientConfig, binary_n
     if the job never gets past the pre-output stage (JXC-5); any failure
     after that point is a normal (non-fallback, mid-stream -- out of scope
     per JXC-6) exit code, same as it always was.
+
+    Stdin job_control: when the proxy's stdin is a pipe/FIFO (Jellyfin's HLS
+    jobs, whose TranscodingThrottler writes p/u/q to it), the submit
+    advertises job_control and a StdinControlForwarder relays those bytes to
+    the worker for the job's life. The reader starts only after the first
+    execution signal, so on a pre-output fallback nothing has been read and
+    the local ffmpeg inherits the untouched pipe; bytes written before then
+    wait in the pipe buffer and are forwarded in order once it starts. A
+    TTY, /dev/null or closed stdin advertises nothing and starts no reader.
     """
+    job_control = stdin_is_control_pipe(STDIN_CONTROL_FD)
     job, first_message, agen = await _submit_and_await_first_signal(
-        client, binary_name, job_args, config.coordinator_request_timeout
+        client, binary_name, job_args, config.coordinator_request_timeout, job_control=job_control
     )
+
+    forwarder: Optional[StdinControlForwarder] = None
+    if job_control:
+        forwarder = StdinControlForwarder(client, str(job.job_id), fd=STDIN_CONTROL_FD)
+        if not forwarder.start():
+            forwarder = None
 
     hb_task = asyncio.create_task(heartbeat_loop_task(config, config.telemetry_heartbeat_interval))
     try:
@@ -359,6 +395,8 @@ async def _run_dffmpeg_job(client: DFFmpegClient, config: ClientConfig, binary_n
             agen=agen,
         )
     finally:
+        if forwarder is not None:
+            await forwarder.stop()
         hb_task.cancel()
         try:
             await hb_task
