@@ -176,3 +176,65 @@ async def test_http_polling_client_non_streaming_config(mock_client_cls):
     call_kwargs = mock_client.stream.call_args[1]
     headers = call_kwargs.get("headers", {})
     assert headers.get("Accept") == "application/json"
+
+
+def _polling_transport() -> HTTPPollingClientTransport:
+    return HTTPPollingClientTransport(
+        client_id="w", hmac_key="x" * 44, coordinator_url="http://localhost:8000", poll_wait=1
+    )
+
+
+@pytest.mark.asyncio
+async def test_unknown_message_type_is_skipped_and_cursor_advances():
+    """A message type newer than this build is logged and skipped, never re-polled forever."""
+    transport = _polling_transport()
+    job_id = ULID()
+    known_id, unknown_id = ULID(), ULID()
+    assert unknown_id > known_id
+    await transport._process_message_payload(
+        {
+            "messages": [
+                {
+                    "message_id": str(known_id),
+                    "recipient_id": "w",
+                    "job_id": str(job_id),
+                    "message_type": "job_status",
+                    "payload": {"status": "canceling"},
+                },
+                {
+                    "message_id": str(unknown_id),
+                    "recipient_id": "w",
+                    "job_id": str(job_id),
+                    "message_type": "some_future_type",
+                    "payload": {"anything": 1},
+                },
+            ]
+        }
+    )
+    assert transport._message_queue.qsize() == 1
+    assert transport.receive_nowait().message_id == known_id
+    # Cursor moved past the skipped message so the server does not resend it.
+    assert transport._last_message_id == unknown_id
+
+
+@pytest.mark.asyncio
+async def test_job_control_message_parses_on_polling_transport():
+    transport = _polling_transport()
+    job_id = ULID()
+    await transport._process_message_payload(
+        {
+            "messages": [
+                {
+                    "message_id": str(ULID()),
+                    "recipient_id": "w",
+                    "job_id": str(job_id),
+                    "message_type": "job_control",
+                    "payload": {"job_id": str(job_id), "control": "p"},
+                }
+            ]
+        }
+    )
+    msg = transport.receive_nowait()
+    assert msg.message_type == "job_control"
+    assert msg.payload.control == "p"
+    assert msg.payload.eof is False

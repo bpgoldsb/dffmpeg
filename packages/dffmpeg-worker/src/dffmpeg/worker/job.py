@@ -101,6 +101,29 @@ class JobRunner:
             except asyncio.CancelledError:
                 pass
 
+    async def job_control(self, control: str, eof: bool = False) -> None:
+        """
+        Forwards a job_control message to the executor: control bytes written
+        verbatim to the process stdin, then (on client EOF) closes stdin.
+        Executors without stdin support log and ignore it.
+        """
+        send_control = getattr(self.executor, "send_control", None)
+        close_stdin = getattr(self.executor, "close_stdin", None)
+        if send_control is None or close_stdin is None:
+            logger.warning(f"[{self.client_id}] Job {self.job_id}: executor has no stdin control; job_control ignored")
+            return
+        if control:
+            await send_control(control)
+        if eof:
+            await close_stdin()
+
+    async def resume_if_paused(self, reason: str) -> bool:
+        """Writes `u` to a paused job_control job. Returns True if it was paused."""
+        resume = getattr(self.executor, "resume", None)
+        if resume is None:
+            return False
+        return bool(await resume(reason))
+
     async def _heartbeat_loop(self):
         """Sends periodic heartbeats to the coordinator."""
         path = self.coordinator_paths["heartbeat"]

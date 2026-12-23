@@ -8,6 +8,7 @@ from ulid import ULID
 from dffmpeg.common.http_client import AuthenticatedAsyncClient
 from dffmpeg.common.loop_utils import heartbeat_loop
 from dffmpeg.common.models import (
+    JobControlMessage,
     JobRequestMessage,
     JobStatusMessage,
     JobStatusUpdate,
@@ -108,6 +109,17 @@ class Worker:
             "to catch in-flight assignments..."
         )
         await asyncio.sleep(self.config.min_drain_time_seconds)
+
+        # A paused job (job_control `p`) cannot finish, so a drain would wait on
+        # it until the auto-resume bound. Resume paused jobs so they can.
+        for runner in list(self._active_jobs.values()):
+            resume_if_paused = getattr(runner, "resume_if_paused", None)
+            if resume_if_paused is None:
+                continue
+            try:
+                await resume_if_paused("worker draining")
+            except Exception as e:
+                logger.warning(f"[{self.client_id}] Draining: failed to resume paused job {runner.job_id}: {e}")
 
         active_tasks = [
             j._main_task  # pyright: ignore[reportPrivateUsage]
@@ -265,8 +277,10 @@ class Worker:
                         await self._handle_job_status(message)
                     elif isinstance(message, VerifyRegistrationMessage):
                         await self._handle_verify_registration(message)
+                    elif isinstance(message, JobControlMessage):
+                        await self._handle_job_control(message)
                     else:
-                        logger.debug(f"Ignored message type: {message.message_type}")
+                        logger.info(f"Ignored message type: {message.message_type}")
         except Exception as e:
             logger.error(f"Transport listener error: {e}")
 
@@ -342,6 +356,8 @@ class Worker:
                 arguments=message.payload.arguments,
                 path_map=path_map,
                 working_directory=message.payload.working_directory,
+                job_control=message.payload.supports_job_control,
+                max_pause_seconds=self.config.job_control_max_pause_minutes * 60.0,
             )
 
             runner = JobRunner(
@@ -395,6 +411,28 @@ class Worker:
                 # We don't have this job, but the coordinator expects an ACK
                 logger.info(f"Acking cancel request for unknown job {job_id}")
                 await self._report_job_failure(job_id, "canceled")
+
+    async def _handle_job_control(self, message: JobControlMessage):
+        """
+        Forwards client stdin control bytes (`p`/`u`/`q`, client EOF) to a running
+        job. Unknown jobs and jobs without the capability are logged and ignored.
+        """
+        job_id_str = message.payload.job_id
+        try:
+            job_id = ULID.from_str(job_id_str)
+        except ValueError:
+            logger.warning(f"job_control with invalid job ID {job_id_str!r}; ignored")
+            return
+
+        runner = self._active_jobs.get(job_id)
+        if runner is None:
+            logger.debug(f"job_control for unknown job {job_id}; ignored")
+            return
+
+        try:
+            await runner.job_control(message.payload.control, eof=message.payload.eof)
+        except Exception as e:
+            logger.error(f"Failed to apply job_control to job {job_id}: {e}")
 
     def _cleanup_job(self, job_id: ULID):
         """

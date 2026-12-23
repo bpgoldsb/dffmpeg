@@ -51,6 +51,11 @@ class WorkerConfig(BaseModel):
     min_drain_time_seconds: float = 5.0
     log_batch_size: int = 100
     log_batch_delay: float = 0.25
+    # Bounded pause for job_control jobs: a job paused (`p` on its stdin) for
+    # longer than this is resumed with `u` and a logged forced resume. It is
+    # never killed for being paused. Guards against a lost `u` (the client's
+    # resume is sent once, not repeated) leaving an encode paused for good.
+    job_control_max_pause_minutes: float = Field(default=10.0, gt=0)
     coordinator: CoordinatorConnectionConfig = Field(default_factory=CoordinatorConnectionConfig)
     transports: ClientTransportConfig = Field(default_factory=ClientTransportConfig)
     binaries: dict[str, str] = Field(default_factory=dict)

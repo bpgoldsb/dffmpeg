@@ -171,3 +171,58 @@ def test_log_entry_ending_default_backward_compatibility():
     entry_dict["ending"] = "cr"
     entry = LogEntry.model_validate(entry_dict)
     assert entry.ending == LogEnding.CR
+
+
+def test_job_control_message_roundtrip():
+    from dffmpeg.common.models import JobControlMessage, JobControlPayload
+
+    job_id = ULID()
+    msg = JobControlMessage(
+        recipient_id="worker-1", job_id=job_id, payload=JobControlPayload(job_id=str(job_id), control="pu")
+    )
+    data = msg.model_dump(mode="json")
+    assert data["message_type"] == "job_control"
+    parsed = TypeAdapter(Message).validate_python(data)
+    assert isinstance(parsed, JobControlMessage)
+    assert parsed.payload.control == "pu"
+    assert parsed.payload.eof is False
+
+
+@pytest.mark.parametrize("control", ["p", "u", "q", "pu", "upq"])
+def test_job_control_payload_allows_control_bytes(control):
+    from dffmpeg.common.models import JobControlPayload
+
+    assert JobControlPayload(job_id="j", control=control).control == control
+
+
+@pytest.mark.parametrize("control", ["x", "p\n", "P", "+", "c"])
+def test_job_control_payload_rejects_other_bytes(control):
+    from dffmpeg.common.models import JobControlPayload
+
+    with pytest.raises(ValidationError):
+        JobControlPayload(job_id="j", control=control)
+
+
+def test_job_control_payload_needs_control_or_eof():
+    from dffmpeg.common.models import JobControlPayload
+
+    with pytest.raises(ValidationError):
+        JobControlPayload(job_id="j")
+    assert JobControlPayload(job_id="j", eof=True).control == ""
+
+
+def test_job_control_capability_defaults_false_and_flows_via_supported_features():
+    from dffmpeg.common.models import JOB_CONTROL_FEATURE
+
+    assert JOB_CONTROL_FEATURE == "job_control"
+    req = JobRequest(binary_name="ffmpeg", supported_transports=["http_polling"])
+    assert req.supports_job_control is False
+    req = JobRequest(
+        binary_name="ffmpeg", supported_transports=["http_polling"], supported_features=[JOB_CONTROL_FEATURE]
+    )
+    assert req.supports_job_control is True
+    # An old coordinator's worker payload has no supported_features at all.
+    old = JobRequestPayload.model_validate({"job_id": "j", "binary_name": "ffmpeg", "arguments": [], "paths": []})
+    assert old.supports_job_control is False
+    job = Job(requester_id="c", binary_name="ffmpeg", status="pending", supported_features=[JOB_CONTROL_FEATURE])
+    assert job.supports_job_control is True

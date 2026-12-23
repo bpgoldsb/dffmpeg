@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
-from pydantic import BaseModel, Discriminator, Field, Tag
+from pydantic import BaseModel, Discriminator, Field, Tag, model_validator
 from ulid import ULID
 
 ClientId: str = Field(min_length=1)
@@ -61,6 +61,16 @@ type JobStatus = Literal["pending", "assigned", "running", "completed", "failed"
 
 default_job_heartbeat_interval = 5
 
+# Capability a client puts in JobRequest.supported_features to say it forwards
+# its stdin control bytes as job_control messages (see JobControlMessage). The
+# worker then spawns the job's process with a stdin pipe. supported_features is
+# already persisted by the coordinator and forwarded to the worker in
+# JobRequestPayload, so the capability needs no coordinator change to arrive.
+JOB_CONTROL_FEATURE = "job_control"
+
+# The bytes a job_control message may carry: p (pause), u (resume), q (quit).
+JOB_CONTROL_ALLOWED_BYTES = "puq"
+
 
 class Job(BaseModel):
     """
@@ -101,6 +111,11 @@ class Job(BaseModel):
     monitor: bool = False
     supported_features: List[str] = Field(default_factory=list)
 
+    @property
+    def supports_job_control(self) -> bool:
+        """True if the client advertised JOB_CONTROL_FEATURE (stdin pipe + job_control messages)."""
+        return JOB_CONTROL_FEATURE in self.supported_features
+
 
 class JobRequest(BaseModel):
     """
@@ -125,6 +140,11 @@ class JobRequest(BaseModel):
     monitor: bool = False
     heartbeat_interval: Optional[int] = None
     supported_features: List[str] = Field(default_factory=list)
+
+    @property
+    def supports_job_control(self) -> bool:
+        """True if the client advertised JOB_CONTROL_FEATURE (stdin pipe + job_control messages)."""
+        return JOB_CONTROL_FEATURE in self.supported_features
 
 
 class JobRecord(Job, TransportRecord):
@@ -186,6 +206,11 @@ class JobRequestPayload(BaseModel):
     working_directory: Optional[str] = None
     heartbeat_interval: int = default_job_heartbeat_interval
     supported_features: List[str] = Field(default_factory=list)
+
+    @property
+    def supports_job_control(self) -> bool:
+        """True if the client advertised JOB_CONTROL_FEATURE (stdin pipe + job_control messages)."""
+        return JOB_CONTROL_FEATURE in self.supported_features
 
 
 type JobStatusUpdateStatus = Literal["completed", "failed", "canceled"]
@@ -254,7 +279,9 @@ class VerifyRegistrationPayload(BaseModel):
     registration_token: str = Field(min_length=1)
 
 
-type MessageType = Literal["job_status", "job_request", "job_logs", "verify_registration", "job_stream_mode_switch"]
+type MessageType = Literal[
+    "job_status", "job_request", "job_logs", "verify_registration", "job_stream_mode_switch", "job_control"
+]
 
 
 class BaseMessage(BaseModel):
@@ -312,6 +339,45 @@ class JobStreamModeSwitchMessage(BaseMessage):
     payload: JobStreamModeSwitchPayload
 
 
+# Job control: forward the single-byte interactive commands a client writes to
+# ffmpeg's stdin (Jellyfin throttles HLS encodes with `p` = pause, `u` = resume)
+# to the worker's ffmpeg. Additive and fire-and-forget: no sequence number, no
+# ack. A worker only acts on it for jobs whose client advertised
+# JOB_CONTROL_FEATURE in `supported_features` (the job was then spawned with a
+# stdin pipe); for any other job, and on workers that predate this message, it
+# is logged and ignored.
+
+
+class JobControlPayload(BaseModel):
+    """
+    Payload for forwarding stdin control bytes to a running job's process.
+
+    Attributes:
+        job_id (str): The job the control bytes are for.
+        control (str): Raw control bytes, written verbatim to the process stdin,
+            in order. Restricted to JOB_CONTROL_ALLOWED_BYTES; may be empty only
+            when `eof` is set.
+        eof (bool): The client's own stdin reached EOF. The worker closes the
+            process stdin, after a resume (`u`) if the job is paused, so a job
+            is never left paused with no way to resume it.
+    """
+
+    job_id: str = Field(min_length=1)
+    control: str = Field(default="", max_length=64, pattern=f"^[{JOB_CONTROL_ALLOWED_BYTES}]*$")
+    eof: bool = False
+
+    @model_validator(mode="after")
+    def _control_or_eof(self) -> "JobControlPayload":
+        if not self.control and not self.eof:
+            raise ValueError("job_control payload needs control bytes or eof")
+        return self
+
+
+class JobControlMessage(BaseMessage):
+    message_type: Literal["job_control"] = "job_control"
+    payload: JobControlPayload
+
+
 class StreamProgress(BaseModel):
     """
     Represents the client's current consumption progress in bytes for a specific job stream.
@@ -335,6 +401,7 @@ type Message = Annotated[
         Annotated[JobLogsMessage, Tag("job_logs")],
         Annotated[VerifyRegistrationMessage, Tag("verify_registration")],
         Annotated[JobStreamModeSwitchMessage, Tag("job_stream_mode_switch")],
+        Annotated[JobControlMessage, Tag("job_control")],
     ],
     Discriminator("message_type"),
 ]

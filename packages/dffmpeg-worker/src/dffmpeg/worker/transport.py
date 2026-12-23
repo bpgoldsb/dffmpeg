@@ -84,6 +84,14 @@ class WorkerTransportManager:
         """
         latest_by_job: Dict[str, BaseMessage] = {}
         for msg in batch:
+            # job_control messages are an ordered byte stream (p, u, ...), not job
+            # state: never collapse them, neither with each other nor with the
+            # job's status messages, or a control message could swallow a cancel.
+            # Keyed by message_id, they keep their place in the sorted output.
+            if getattr(msg, "message_type", None) == "job_control":
+                latest_by_job[f"job_control:{msg.message_id}"] = msg
+                continue
+
             # All job-related messages must have a job_id (ULID or str)
             job_id = getattr(msg, "job_id", getattr(getattr(msg, "payload", None), "job_id", None))
 

@@ -63,7 +63,21 @@ class HTTPPollingClientTransport(BaseClientTransport):
                 self._last_message_id = msg.message_id
                 await self._message_queue.put(msg)
             except Exception as e:
-                logger.error(f"Failed to parse message: {e}")
+                # Most often a message type newer than this build (e.g. a newer
+                # coordinator). Log and skip it, but still move the cursor past
+                # it: the server pages by message_id > last_message_id, so a
+                # skipped message left as the newest would be re-sent, and
+                # re-logged, on every poll.
+                msg_type = msg_data.get("message_type") if isinstance(msg_data, dict) else None
+                logger.warning(f"Ignoring message that failed to parse (message_type={msg_type!r}): {e}")
+                raw_id = msg_data.get("message_id") if isinstance(msg_data, dict) else None
+                if raw_id:
+                    try:
+                        skipped_id = ULID.from_str(str(raw_id))
+                    except ValueError:
+                        continue
+                    if self._last_message_id is None or skipped_id > self._last_message_id:
+                        self._last_message_id = skipped_id
 
     async def _poll_loop(self):
         if not self._client or not self.poll_path:
